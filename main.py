@@ -589,20 +589,24 @@ class HectorBot(commands.Bot):
 
         self.oai = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
         self.store = HectorStore(DATABASE_URL, self.oai) if DATABASE_URL else None
-        self.http: aiohttp.ClientSession | None = None
+        # Do not call this ``self.http``: discord.Client already owns that name
+        # for its internal HTTPClient. Overwriting it prevents Discord from booting.
+        self.openrouter_session: aiohttp.ClientSession | None = None
         self.ci = ""
         self._bootstrapped = False
 
     async def setup_hook(self):
-        self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=360))
+        self.openrouter_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=360)
+        )
         self.ci = CI_PATH.read_text(encoding="utf-8")
         if self.store:
             await asyncio.to_thread(self.store.init_schema)
             await self.seed_memories()
 
     async def close(self):
-        if self.http:
-            await self.http.close()
+        if self.openrouter_session:
+            await self.openrouter_session.close()
         await super().close()
 
     async def seed_memories(self) -> tuple[int, int]:
@@ -1017,7 +1021,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
     async def openrouter_tool_loop(
         self, messages: list[dict[str, Any]], context: ToolContext
     ) -> str:
-        if not self.http or not OPENROUTER_API_KEY:
+        if not self.openrouter_session or not OPENROUTER_API_KEY:
             raise RuntimeError("OpenRouter is not configured")
 
         headers = {
@@ -1038,7 +1042,9 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 "max_tokens": MAX_OUTPUT_TOKENS,
                 "temperature": 0.82,
             }
-            async with self.http.post(OPENROUTER_URL, headers=headers, json=payload) as response:
+            async with self.openrouter_session.post(
+                OPENROUTER_URL, headers=headers, json=payload
+            ) as response:
                 body = await response.text()
                 if response.status >= 400:
                     raise RuntimeError(f"OpenRouter {response.status}: {body[:800]}")
