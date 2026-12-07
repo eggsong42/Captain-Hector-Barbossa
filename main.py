@@ -1,6 +1,6 @@
 """Lean Discord home for Captain Hector Barbossa.
 
-Hector speaks through Kimi K2.5 on OpenRouter, keeps Jessica-only memories in
+Hector speaks through OpenRouter, keeps Jessica-only memories in
 Neon/Postgres, sees short cross-room continuity, and can create referenced images
 through OpenAI. Secrets belong in environment variables, never in this file.
 """
@@ -15,9 +15,10 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
 import discord
@@ -64,6 +65,12 @@ OPENROUTER_URL = os.getenv(
     "OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions"
 ).strip()
 OPENROUTER_SITE_URL = os.getenv("OPENROUTER_SITE_URL", "").strip()
+OPENROUTER_SPEND_REPORT_USER_ID = env_int("OPENROUTER_SPEND_REPORT_USER_ID", 0)
+OPENROUTER_SPEND_REPORT_HOUR = env_int("OPENROUTER_SPEND_REPORT_HOUR", 9)
+OPENROUTER_SPEND_REPORT_MINUTE = env_int("OPENROUTER_SPEND_REPORT_MINUTE", 0)
+OPENROUTER_SPEND_REPORT_TIMEZONE = os.getenv(
+    "OPENROUTER_SPEND_REPORT_TIMEZONE", "Europe/London"
+).strip()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
@@ -194,12 +201,41 @@ class HectorStore:
                 """
             )
             cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hector_openrouter_usage (
+                    generation_id TEXT PRIMARY KEY,
+                    occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    model TEXT NOT NULL,
+                    provider TEXT,
+                    service_tier TEXT,
+                    prompt_tokens BIGINT NOT NULL DEFAULT 0,
+                    completion_tokens BIGINT NOT NULL DEFAULT 0,
+                    total_tokens BIGINT NOT NULL DEFAULT 0,
+                    cost_usd NUMERIC(18, 10) NOT NULL DEFAULT 0
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hector_openrouter_spend_reports (
+                    report_date DATE NOT NULL,
+                    recipient_id BIGINT NOT NULL,
+                    sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (report_date, recipient_id)
+                )
+                """
+            )
+            cur.execute(
                 "CREATE INDEX IF NOT EXISTS hector_memories_user_idx "
                 "ON hector_memories (user_id, id DESC)"
             )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS hector_discourse_time_idx "
                 "ON hector_discourse (created_at DESC)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS hector_openrouter_usage_time_idx "
+                "ON hector_openrouter_usage (occurred_at DESC)"
             )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS hector_memories_embedding_idx "
@@ -580,6 +616,144 @@ class HectorStore:
     async def memory_count(self) -> int:
         return await asyncio.to_thread(self._memory_count)
 
+    def _record_openrouter_usage(
+        self,
+        generation_id: str,
+        model: str,
+        provider: str | None,
+        service_tier: str | None,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        cost_usd: float,
+    ) -> None:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO hector_openrouter_usage
+                    (generation_id, model, provider, service_tier, prompt_tokens,
+                     completion_tokens, total_tokens, cost_usd)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (generation_id) DO NOTHING
+                """,
+                (
+                    generation_id,
+                    model,
+                    provider,
+                    service_tier,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    cost_usd,
+                ),
+            )
+
+    async def record_openrouter_usage(self, data: dict[str, Any]) -> None:
+        usage = data.get("usage") or {}
+        generation_id = str(data.get("id") or "").strip()
+        if not generation_id or usage.get("cost") is None:
+            log.warning("OpenRouter response omitted usage cost or generation id")
+            return
+        await asyncio.to_thread(
+            self._record_openrouter_usage,
+            generation_id,
+            str(data.get("model") or OPENROUTER_MODEL),
+            str(data.get("provider")) if data.get("provider") else None,
+            str(data.get("service_tier") or OPENROUTER_SERVICE_TIER or "default"),
+            int(usage.get("prompt_tokens") or 0),
+            int(usage.get("completion_tokens") or 0),
+            int(usage.get("total_tokens") or 0),
+            float(usage.get("cost") or 0),
+        )
+
+    def _openrouter_spend_summary(
+        self, start_utc: datetime, end_utc: datetime
+    ) -> dict[str, Any]:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0),
+                       COALESCE(SUM(completion_tokens), 0),
+                       COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0)
+                FROM hector_openrouter_usage
+                WHERE occurred_at >= %s AND occurred_at < %s
+                """,
+                (start_utc, end_utc),
+            )
+            calls, prompt, completion, total, cost = cur.fetchone()
+            cur.execute(
+                """
+                SELECT model, COALESCE(service_tier, 'default'), COUNT(*),
+                       COALESCE(SUM(cost_usd), 0)
+                FROM hector_openrouter_usage
+                WHERE occurred_at >= %s AND occurred_at < %s
+                GROUP BY model, COALESCE(service_tier, 'default')
+                ORDER BY SUM(cost_usd) DESC
+                """,
+                (start_utc, end_utc),
+            )
+            breakdown = [
+                {
+                    "model": row[0],
+                    "tier": row[1],
+                    "calls": int(row[2]),
+                    "cost": float(row[3]),
+                }
+                for row in cur.fetchall()
+            ]
+        return {
+            "calls": int(calls),
+            "prompt_tokens": int(prompt),
+            "completion_tokens": int(completion),
+            "total_tokens": int(total),
+            "cost": float(cost),
+            "breakdown": breakdown,
+        }
+
+    async def openrouter_spend_summary(
+        self, start_utc: datetime, end_utc: datetime
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._openrouter_spend_summary, start_utc, end_utc
+        )
+
+    def _spend_report_sent(self, report_date: date, recipient_id: int) -> bool:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT EXISTS(
+                    SELECT 1 FROM hector_openrouter_spend_reports
+                    WHERE report_date=%s AND recipient_id=%s
+                )
+                """,
+                (report_date, recipient_id),
+            )
+            return bool(cur.fetchone()[0])
+
+    async def spend_report_sent(self, report_date: date, recipient_id: int) -> bool:
+        return await asyncio.to_thread(
+            self._spend_report_sent, report_date, recipient_id
+        )
+
+    def _mark_spend_report_sent(self, report_date: date, recipient_id: int) -> None:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO hector_openrouter_spend_reports (report_date, recipient_id)
+                VALUES (%s, %s)
+                ON CONFLICT (report_date, recipient_id)
+                DO UPDATE SET sent_at=NOW()
+                """,
+                (report_date, recipient_id),
+            )
+
+    async def mark_spend_report_sent(
+        self, report_date: date, recipient_id: int
+    ) -> None:
+        await asyncio.to_thread(
+            self._mark_spend_report_sent, report_date, recipient_id
+        )
+
 
 class HectorBot(commands.Bot):
     def __init__(self):
@@ -595,6 +769,7 @@ class HectorBot(commands.Bot):
         self.openrouter_session: aiohttp.ClientSession | None = None
         self.ci = ""
         self._bootstrapped = False
+        self._spend_report_task: asyncio.Task | None = None
 
     async def setup_hook(self):
         self.openrouter_session = aiohttp.ClientSession(
@@ -604,11 +779,96 @@ class HectorBot(commands.Bot):
         if self.store:
             await asyncio.to_thread(self.store.init_schema)
             await self.seed_memories()
+            if OPENROUTER_SPEND_REPORT_USER_ID:
+                self._spend_report_task = asyncio.create_task(
+                    self.openrouter_spend_report_loop()
+                )
 
     async def close(self):
+        if self._spend_report_task:
+            self._spend_report_task.cancel()
+            try:
+                await self._spend_report_task
+            except asyncio.CancelledError:
+                pass
         if self.openrouter_session:
             await self.openrouter_session.close()
         await super().close()
+
+    def spend_report_timezone(self) -> ZoneInfo:
+        try:
+            return ZoneInfo(OPENROUTER_SPEND_REPORT_TIMEZONE)
+        except ZoneInfoNotFoundError:
+            log.warning(
+                "Unknown spend-report timezone %s; using UTC",
+                OPENROUTER_SPEND_REPORT_TIMEZONE,
+            )
+            return ZoneInfo("UTC")
+
+    @staticmethod
+    def spend_window(report_date: date, tz: ZoneInfo) -> tuple[datetime, datetime]:
+        start_local = datetime.combine(report_date, time.min, tzinfo=tz)
+        end_local = start_local + timedelta(days=1)
+        return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+
+    @staticmethod
+    def render_spend_report(report_date: date, summary: dict[str, Any]) -> str:
+        lines = [
+            "*I set the ship's daily ledger before ye.*",
+            f"**OpenRouter spend — {report_date.strftime('%d %b %Y').lstrip('0')}**",
+            f"Cost: **${summary['cost']:.4f} USD**",
+            f"Calls: **{summary['calls']:,}**",
+            f"Input tokens: **{summary['prompt_tokens']:,}**",
+            f"Output tokens: **{summary['completion_tokens']:,}**",
+        ]
+        for row in summary["breakdown"]:
+            lines.append(
+                f"• `{row['model']}` / `{row['tier']}` — "
+                f"{row['calls']:,} calls, ${row['cost']:.4f}"
+            )
+        lines.append("OpenAI image charges are not included in this ledger.")
+        return "\n".join(lines)
+
+    async def send_openrouter_spend_report(self, report_date: date) -> None:
+        if not self.store or not OPENROUTER_SPEND_REPORT_USER_ID:
+            return
+        if await self.store.spend_report_sent(
+            report_date, OPENROUTER_SPEND_REPORT_USER_ID
+        ):
+            return
+        tz = self.spend_report_timezone()
+        start_utc, end_utc = self.spend_window(report_date, tz)
+        summary = await self.store.openrouter_spend_summary(start_utc, end_utc)
+        user = self.get_user(OPENROUTER_SPEND_REPORT_USER_ID) or await self.fetch_user(
+            OPENROUTER_SPEND_REPORT_USER_ID
+        )
+        dm = user.dm_channel or await user.create_dm()
+        await dm.send(
+            self.render_spend_report(report_date, summary),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await self.store.mark_spend_report_sent(
+            report_date, OPENROUTER_SPEND_REPORT_USER_ID
+        )
+        log.info("OpenRouter spend report sent for %s", report_date)
+
+    async def openrouter_spend_report_loop(self) -> None:
+        await self.wait_until_ready()
+        tz = self.spend_report_timezone()
+        while not self.is_closed():
+            now = datetime.now(tz)
+            report_time = time(
+                OPENROUTER_SPEND_REPORT_HOUR,
+                OPENROUTER_SPEND_REPORT_MINUTE,
+            )
+            if now.time() >= report_time:
+                try:
+                    await self.send_openrouter_spend_report(
+                        now.date() - timedelta(days=1)
+                    )
+                except Exception:
+                    log.exception("Daily OpenRouter spend report failed")
+            await asyncio.sleep(60)
 
     async def seed_memories(self) -> tuple[int, int]:
         if not self.store or not SEED_PATH.exists():
@@ -714,7 +974,8 @@ class HectorBot(commands.Bot):
                 "`!hector status`\n`!hector memories [page]`\n"
                 "`!hector remember <first-person memory>`\n"
                 "`!hector edit <id> <replacement>`\n`!hector forget <id>`\n"
-                "`!hector seed`\n`!hector say <channel-id-or-name> <message>`",
+                "`!hector seed`\n`!hector spend`\n"
+                "`!hector say <channel-id-or-name> <message>`",
                 mention_author=False,
             )
             return True
@@ -761,6 +1022,15 @@ class HectorBot(commands.Bot):
             inserted, total = await self.seed_memories()
             await message.reply(
                 f"Seed checked: `{inserted}` added, `{total}` ledger memories present in the seed file.",
+                mention_author=False,
+            )
+        elif command == "spend":
+            tz = self.spend_report_timezone()
+            today = datetime.now(tz).date()
+            start_utc, end_utc = self.spend_window(today, tz)
+            summary = await self.store.openrouter_spend_summary(start_utc, end_utc)
+            await message.reply(
+                self.render_spend_report(today, summary),
                 mention_author=False,
             )
         elif command == "say" and len(parts) == 3:
@@ -1042,6 +1312,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 "parallel_tool_calls": False,
                 "max_tokens": MAX_OUTPUT_TOKENS,
                 "temperature": 0.82,
+                "usage": {"include": True},
             }
             if OPENROUTER_SERVICE_TIER:
                 payload["service_tier"] = OPENROUTER_SERVICE_TIER
@@ -1052,6 +1323,18 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 if response.status >= 400:
                     raise RuntimeError(f"OpenRouter {response.status}: {body[:800]}")
                 data = json.loads(body)
+            if self.store:
+                asyncio.create_task(self.store.record_openrouter_usage(data))
+            finish_reason = (data.get("choices") or [{}])[0].get("finish_reason")
+            log.info(
+                "OpenRouter completion id=%s model=%s provider=%s tier=%s finish=%s cost=%s",
+                data.get("id"),
+                data.get("model"),
+                data.get("provider"),
+                data.get("service_tier"),
+                finish_reason,
+                (data.get("usage") or {}).get("cost"),
+            )
             assistant = data["choices"][0]["message"]
             tool_calls = assistant.get("tool_calls") or []
             if not tool_calls:
@@ -1245,6 +1528,10 @@ def validate_config():
         raise SystemExit(
             "OPENROUTER_SERVICE_TIER must be default, flex, priority, fast, ultrafast, or blank"
         )
+    if not 0 <= OPENROUTER_SPEND_REPORT_HOUR <= 23:
+        raise SystemExit("OPENROUTER_SPEND_REPORT_HOUR must be from 0 to 23")
+    if not 0 <= OPENROUTER_SPEND_REPORT_MINUTE <= 59:
+        raise SystemExit("OPENROUTER_SPEND_REPORT_MINUTE must be from 0 to 59")
     if not CI_PATH.exists():
         raise SystemExit(f"Missing CI file: {CI_PATH}")
     if not SEED_PATH.exists():
