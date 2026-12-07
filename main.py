@@ -58,7 +58,8 @@ BASE_DIR = Path(__file__).resolve().parent
 BOT_NAME = os.getenv("BOT_NAME", "Hector")
 DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "moonshotai/kimi-k2.5").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemini-4-neon").strip()
+OPENROUTER_SERVICE_TIER = os.getenv("OPENROUTER_SERVICE_TIER", "").strip().lower()
 OPENROUTER_URL = os.getenv(
     "OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions"
 ).strip()
@@ -1042,6 +1043,8 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 "max_tokens": MAX_OUTPUT_TOKENS,
                 "temperature": 0.82,
             }
+            if OPENROUTER_SERVICE_TIER:
+                payload["service_tier"] = OPENROUTER_SERVICE_TIER
             async with self.openrouter_session.post(
                 OPENROUTER_URL, headers=headers, json=payload
             ) as response:
@@ -1238,6 +1241,10 @@ def validate_config():
             missing.append(name)
     if missing:
         raise SystemExit("Missing required environment variables: " + ", ".join(missing))
+    if OPENROUTER_SERVICE_TIER not in {"", "default", "flex", "priority", "fast", "ultrafast"}:
+        raise SystemExit(
+            "OPENROUTER_SERVICE_TIER must be default, flex, priority, fast, ultrafast, or blank"
+        )
     if not CI_PATH.exists():
         raise SystemExit(f"Missing CI file: {CI_PATH}")
     if not SEED_PATH.exists():
