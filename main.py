@@ -896,8 +896,8 @@ class HectorBot(commands.Bot):
                 try:
                     messages = [
                         msg
-                        async for msg in channel.history(
-                            limit=BOOTSTRAP_MESSAGES_PER_CHANNEL, oldest_first=True
+                        for msg in await self.recent_history(
+                            channel, BOOTSTRAP_MESSAGES_PER_CHANNEL
                         )
                         if msg.content and not msg.content.lower().startswith(COMMAND_PREFIX)
                     ]
@@ -1052,6 +1052,25 @@ class HectorBot(commands.Bot):
             return "DM with Scarlet"
         return f"#{getattr(channel, 'name', 'unknown')}"
 
+    @staticmethod
+    async def recent_history(
+        channel: Any,
+        limit: int,
+        *,
+        before: discord.abc.Snowflake | None = None,
+    ) -> list[discord.Message]:
+        """Fetch the newest messages, then return them in chronological order."""
+        messages = [
+            message
+            async for message in channel.history(
+                limit=max(1, limit),
+                before=before,
+                oldest_first=False,
+            )
+        ]
+        messages.reverse()
+        return messages
+
     async def respond(self, message: discord.Message) -> str:
         history = await self.build_history(message)
         memory_context, query = await self.build_memory_context(message, history)
@@ -1098,7 +1117,15 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
     async def build_history(self, current: discord.Message) -> list[dict[str, Any]]:
         is_dm = isinstance(current.channel, discord.DMChannel)
         limit = DM_HISTORY_LIMIT if is_dm else CHANNEL_HISTORY_LIMIT
-        messages = [m async for m in current.channel.history(limit=limit, oldest_first=True)]
+        # Fetch only messages before the triggering Discord event, then append that
+        # event ourselves. This guarantees that every first model request ends on
+        # the live user turn and never on Hector's previous assistant message.
+        messages = await self.recent_history(
+            current.channel,
+            max(1, limit - 1),
+            before=current,
+        )
+        messages.append(current)
         recent_message_ids = {m.id for m in messages[-VISUAL_MESSAGE_WINDOW:]}
 
         image_budget = VISUAL_IMAGE_LIMIT
@@ -1189,7 +1216,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
         try:
             user = self.get_user(JESSICA_ID) or await self.fetch_user(JESSICA_ID)
             dm = user.dm_channel or await user.create_dm()
-            messages = [m async for m in dm.history(limit=DM_RIBBON_LIMIT, oldest_first=True)]
+            messages = await self.recent_history(dm, DM_RIBBON_LIMIT)
         except (discord.Forbidden, discord.HTTPException, discord.NotFound):
             return ""
         lines = [
@@ -1304,6 +1331,22 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
             headers["HTTP-Referer"] = OPENROUTER_SITE_URL
 
         for _ in range(MAX_TOOL_ROUNDS):
+            if messages and messages[-1].get("role") not in {"user", "tool"}:
+                log.error(
+                    "Repairing invalid OpenRouter turn ending in role=%s",
+                    messages[-1].get("role"),
+                )
+                live = context.message
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[Discord | {self.channel_label(live.channel)} | "
+                            f"{clean_name(live.author)} | user_id={live.author.id}]\n"
+                            f"{live.content or '[The user sent an attachment.]'}"
+                        ),
+                    }
+                )
             payload = {
                 "model": OPENROUTER_MODEL,
                 "messages": messages,
@@ -1373,7 +1416,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 return {"ok": False, "error": "No single readable channel matched."}
             limit = max(1, min(50, int(args.get("limit", 20))))
             lines = []
-            async for msg in channel.history(limit=limit, oldest_first=True):
+            for msg in await self.recent_history(channel, limit):
                 lines.append(
                     {
                         "author": clean_name(msg.author),
