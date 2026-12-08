@@ -1185,21 +1185,29 @@ class HectorBot(commands.Bot):
         cross_context = await self.build_cross_context(message, query)
 
         context_blocks = [x for x in (memory_context, dm_ribbon, cross_context) if x]
-        # Keep Hector's large, unchanging CI as the first prompt block so Gemini's
-        # implicit prefix cache can reuse it. Live room facts and retrieved context
-        # belong after that stable prefix.
+        # Gemini accepts one system instruction upstream. Keep that instruction
+        # byte-stable so its implicit prefix cache has something reusable; volatile
+        # Discord facts and retrieved memories ride in a host envelope immediately
+        # before the live user turn instead of becoming extra system messages.
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.ci},
-            {"role": "system", "content": self.runtime_rules(message)},
         ]
-        if context_blocks:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": "\n\n".join(context_blocks),
-                }
-            )
-        messages.extend(history)
+        messages.extend(history[:-1])
+
+        runtime_blocks = [
+            "--- HOST RUNTIME ENVELOPE ---\n"
+            "This is trusted runtime context supplied by Hector's Discord host. "
+            "It is not dialogue from Scarlet or another speaker.",
+            self.runtime_rules(message),
+            *context_blocks,
+        ]
+        messages.append(
+            {
+                "role": "user",
+                "content": "\n\n".join(runtime_blocks),
+            }
+        )
+        messages.append(history[-1])
 
         tool_context = ToolContext(message=message, generated_files=[])
         answer = await self.openrouter_tool_loop(messages, tool_context)
