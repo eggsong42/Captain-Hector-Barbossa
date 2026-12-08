@@ -264,12 +264,27 @@ class HectorStore:
                     model TEXT NOT NULL,
                     provider TEXT,
                     service_tier TEXT,
+                    session_id TEXT,
                     prompt_tokens BIGINT NOT NULL DEFAULT 0,
+                    cached_tokens BIGINT NOT NULL DEFAULT 0,
+                    cache_write_tokens BIGINT NOT NULL DEFAULT 0,
                     completion_tokens BIGINT NOT NULL DEFAULT 0,
                     total_tokens BIGINT NOT NULL DEFAULT 0,
                     cost_usd NUMERIC(18, 10) NOT NULL DEFAULT 0
                 )
                 """
+            )
+            cur.execute(
+                "ALTER TABLE hector_openrouter_usage "
+                "ADD COLUMN IF NOT EXISTS session_id TEXT"
+            )
+            cur.execute(
+                "ALTER TABLE hector_openrouter_usage "
+                "ADD COLUMN IF NOT EXISTS cached_tokens BIGINT NOT NULL DEFAULT 0"
+            )
+            cur.execute(
+                "ALTER TABLE hector_openrouter_usage "
+                "ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT NOT NULL DEFAULT 0"
             )
             cur.execute(
                 """
@@ -678,7 +693,10 @@ class HectorStore:
         model: str,
         provider: str | None,
         service_tier: str | None,
+        session_id: str,
         prompt_tokens: int,
+        cached_tokens: int,
+        cache_write_tokens: int,
         completion_tokens: int,
         total_tokens: int,
         cost_usd: float,
@@ -687,9 +705,10 @@ class HectorStore:
             cur.execute(
                 """
                 INSERT INTO hector_openrouter_usage
-                    (generation_id, model, provider, service_tier, prompt_tokens,
+                    (generation_id, model, provider, service_tier, session_id,
+                     prompt_tokens, cached_tokens, cache_write_tokens,
                      completion_tokens, total_tokens, cost_usd)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT (generation_id) DO NOTHING
                 """,
                 (
@@ -697,15 +716,21 @@ class HectorStore:
                     model,
                     provider,
                     service_tier,
+                    session_id,
                     prompt_tokens,
+                    cached_tokens,
+                    cache_write_tokens,
                     completion_tokens,
                     total_tokens,
                     cost_usd,
                 ),
             )
 
-    async def record_openrouter_usage(self, data: dict[str, Any]) -> None:
+    async def record_openrouter_usage(
+        self, data: dict[str, Any], session_id: str
+    ) -> None:
         usage = data.get("usage") or {}
+        prompt_details = usage.get("prompt_tokens_details") or {}
         generation_id = str(data.get("id") or "").strip()
         if not generation_id or usage.get("cost") is None:
             log.warning("OpenRouter response omitted usage cost or generation id")
@@ -716,7 +741,10 @@ class HectorStore:
             str(data.get("model") or OPENROUTER_MODEL),
             str(data.get("provider")) if data.get("provider") else None,
             str(data.get("service_tier") or OPENROUTER_SERVICE_TIER or "default"),
+            session_id,
             int(usage.get("prompt_tokens") or 0),
+            int(prompt_details.get("cached_tokens") or 0),
+            int(prompt_details.get("cache_write_tokens") or 0),
             int(usage.get("completion_tokens") or 0),
             int(usage.get("total_tokens") or 0),
             float(usage.get("cost") or 0),
@@ -729,6 +757,9 @@ class HectorStore:
             cur.execute(
                 """
                 SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0),
+                       COALESCE(SUM(cached_tokens), 0),
+                       COALESCE(SUM(cache_write_tokens), 0),
+                       COUNT(*) FILTER (WHERE cached_tokens > 0),
                        COALESCE(SUM(completion_tokens), 0),
                        COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0)
                 FROM hector_openrouter_usage
@@ -736,7 +767,16 @@ class HectorStore:
                 """,
                 (start_utc, end_utc),
             )
-            calls, prompt, completion, total, cost = cur.fetchone()
+            (
+                calls,
+                prompt,
+                cached,
+                cache_writes,
+                cache_hit_calls,
+                completion,
+                total,
+                cost,
+            ) = cur.fetchone()
             cur.execute(
                 """
                 SELECT model, COALESCE(service_tier, 'default'), COUNT(*),
@@ -760,6 +800,9 @@ class HectorStore:
         return {
             "calls": int(calls),
             "prompt_tokens": int(prompt),
+            "cached_tokens": int(cached),
+            "cache_write_tokens": int(cache_writes),
+            "cache_hit_calls": int(cache_hit_calls),
             "completion_tokens": int(completion),
             "total_tokens": int(total),
             "cost": float(cost),
@@ -869,13 +912,19 @@ class HectorBot(commands.Bot):
 
     @staticmethod
     def render_spend_report(report_date: date, summary: dict[str, Any]) -> str:
+        prompt_tokens = summary["prompt_tokens"]
+        cached_tokens = summary["cached_tokens"]
+        cache_rate = (cached_tokens / prompt_tokens * 100) if prompt_tokens else 0.0
         lines = [
             "*I set the ship's daily ledger before ye.*",
             f"**OpenRouter spend — {report_date.strftime('%d %b %Y').lstrip('0')}**",
             f"Cost: **${summary['cost']:.4f} USD**",
             f"Calls: **{summary['calls']:,}**",
-            f"Input tokens: **{summary['prompt_tokens']:,}**",
+            f"Input tokens: **{prompt_tokens:,}**",
             f"Output tokens: **{summary['completion_tokens']:,}**",
+            f"Cached input: **{cached_tokens:,}** (**{cache_rate:.1f}%** of input)",
+            f"Cache-hit calls: **{summary['cache_hit_calls']:,}/{summary['calls']:,}**",
+            f"Cache-write tokens: **{summary['cache_write_tokens']:,}**",
         ]
         for row in summary["breakdown"]:
             lines.append(
@@ -952,8 +1001,8 @@ class HectorBot(commands.Bot):
                 try:
                     messages = [
                         msg
-                        async for msg in channel.history(
-                            limit=BOOTSTRAP_MESSAGES_PER_CHANNEL, oldest_first=True
+                        for msg in await self.recent_history(
+                            channel, BOOTSTRAP_MESSAGES_PER_CHANNEL
                         )
                         if msg.content and not msg.content.lower().startswith(COMMAND_PREFIX)
                     ]
@@ -1108,15 +1157,41 @@ class HectorBot(commands.Bot):
             return "DM with Scarlet"
         return f"#{getattr(channel, 'name', 'unknown')}"
 
+    @staticmethod
+    async def recent_history(
+        channel: Any,
+        limit: int,
+        *,
+        before: discord.abc.Snowflake | None = None,
+    ) -> list[discord.Message]:
+        """Fetch the newest messages, then present them in chronological order."""
+        if limit <= 0:
+            return []
+        messages = [
+            msg
+            async for msg in channel.history(
+                limit=limit,
+                before=before,
+                oldest_first=False,
+            )
+        ]
+        messages.reverse()
+        return messages
+
     async def respond(self, message: discord.Message) -> str:
         history = await self.build_history(message)
         memory_context, query = await self.build_memory_context(message, history)
         dm_ribbon = await self.build_dm_ribbon(message)
         cross_context = await self.build_cross_context(message, query)
 
-        system = self.ci + "\n\n" + self.runtime_rules(message)
         context_blocks = [x for x in (memory_context, dm_ribbon, cross_context) if x]
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        # Keep Hector's large, unchanging CI as the first prompt block so Gemini's
+        # implicit prefix cache can reuse it. Live room facts and retrieved context
+        # belong after that stable prefix.
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.ci},
+            {"role": "system", "content": self.runtime_rules(message)},
+        ]
         if context_blocks:
             messages.append(
                 {
@@ -1154,7 +1229,12 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
     async def build_history(self, current: discord.Message) -> list[dict[str, Any]]:
         is_dm = isinstance(current.channel, discord.DMChannel)
         limit = DM_HISTORY_LIMIT if is_dm else CHANNEL_HISTORY_LIMIT
-        messages = [m async for m in current.channel.history(limit=limit, oldest_first=True)]
+        messages = await self.recent_history(
+            current.channel,
+            max(0, limit - 1),
+            before=current,
+        )
+        messages.append(current)
         recent_message_ids = {m.id for m in messages[-VISUAL_MESSAGE_WINDOW:]}
 
         image_budget = VISUAL_IMAGE_LIMIT
@@ -1262,7 +1342,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
         try:
             user = self.get_user(JESSICA_ID) or await self.fetch_user(JESSICA_ID)
             dm = user.dm_channel or await user.create_dm()
-            messages = [m async for m in dm.history(limit=DM_RIBBON_LIMIT, oldest_first=True)]
+            messages = await self.recent_history(dm, DM_RIBBON_LIMIT)
         except (discord.Forbidden, discord.HTTPException, discord.NotFound):
             return ""
         lines = [
@@ -1376,9 +1456,46 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
         if OPENROUTER_SITE_URL:
             headers["HTTP-Referer"] = OPENROUTER_SITE_URL
 
+        if isinstance(context.message.channel, discord.DMChannel):
+            session_id = f"hector:dm:{context.message.author.id}"
+        else:
+            guild_id = context.message.guild.id if context.message.guild else 0
+            session_id = (
+                f"hector:guild:{guild_id}:channel:{context.message.channel.id}"
+            )
+
+        # Gemini rejects assistant-prefill requests. build_history() deliberately
+        # ends on the live Discord message, but keep a final defence here so a
+        # future history change can never send an assistant turn last.
+        last_role = messages[-1].get("role") if messages else None
+        if last_role not in {"user", "tool"}:
+            attachment_names = ", ".join(
+                attachment.filename for attachment in context.message.attachments
+            )
+            live_text = context.message.content.strip()
+            if attachment_names:
+                live_text += f"\n[Attachments: {attachment_names}]"
+            if not live_text:
+                live_text = "[The user sent a non-text Discord message.]"
+            log.error(
+                "OpenRouter prompt ended with role=%s; appending live user turn",
+                last_role,
+            )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[Discord | {self.channel_label(context.message.channel)} | "
+                        f"{clean_name(context.message.author)} | "
+                        f"user_id={context.message.author.id}]\n{live_text}"
+                    ),
+                }
+            )
+
         for _ in range(MAX_TOOL_ROUNDS):
             payload = {
                 "model": OPENROUTER_MODEL,
+                "session_id": session_id,
                 "messages": messages,
                 "tools": self.tool_schemas(),
                 "tool_choice": "auto",
@@ -1397,16 +1514,32 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                     raise RuntimeError(f"OpenRouter {response.status}: {body[:800]}")
                 data = json.loads(body)
             if self.store:
-                asyncio.create_task(self.store.record_openrouter_usage(data))
+                asyncio.create_task(
+                    self.store.record_openrouter_usage(data, session_id)
+                )
             finish_reason = (data.get("choices") or [{}])[0].get("finish_reason")
+            usage = data.get("usage") or {}
+            prompt_details = usage.get("prompt_tokens_details") or {}
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            cached_tokens = int(prompt_details.get("cached_tokens") or 0)
+            cache_rate = (
+                cached_tokens / prompt_tokens * 100 if prompt_tokens else 0.0
+            )
             log.info(
-                "OpenRouter completion id=%s model=%s provider=%s tier=%s finish=%s cost=%s",
+                "OpenRouter completion id=%s model=%s provider=%s tier=%s "
+                "finish=%s cost=%s prompt=%s cached=%s cache_write=%s "
+                "cache_rate=%.1f%% session=%s",
                 data.get("id"),
                 data.get("model"),
                 data.get("provider"),
                 data.get("service_tier"),
                 finish_reason,
-                (data.get("usage") or {}).get("cost"),
+                usage.get("cost"),
+                prompt_tokens,
+                cached_tokens,
+                int(prompt_details.get("cache_write_tokens") or 0),
+                cache_rate,
+                session_id,
             )
             assistant = data["choices"][0]["message"]
             tool_calls = assistant.get("tool_calls") or []
@@ -1446,7 +1579,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 return {"ok": False, "error": "No single readable channel matched."}
             limit = max(1, min(50, int(args.get("limit", 20))))
             lines = []
-            async for msg in channel.history(limit=limit, oldest_first=True):
+            for msg in await self.recent_history(channel, limit):
                 lines.append(
                     {
                         "author": clean_name(msg.author),
