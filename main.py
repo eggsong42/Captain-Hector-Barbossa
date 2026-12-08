@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ import discord
 import psycopg2
 from discord.ext import commands
 from openai import AsyncOpenAI
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 try:
     from dotenv import load_dotenv
@@ -106,6 +108,10 @@ MEMORY_RAG_LIMIT = env_int("MEMORY_RAG_LIMIT", 15)
 CROSS_CHAT_RAG_LIMIT = env_int("CROSS_CHAT_RAG_LIMIT", 8)
 VISUAL_MESSAGE_WINDOW = env_int("VISUAL_MESSAGE_WINDOW", 4)
 VISUAL_IMAGE_LIMIT = env_int("VISUAL_IMAGE_LIMIT", 4)
+VISUAL_MAX_EDGE = env_int("VISUAL_MAX_EDGE", 1600)
+VISUAL_JPEG_QUALITY = env_int("VISUAL_JPEG_QUALITY", 82)
+VISUAL_MAX_IMAGE_BYTES = env_int("VISUAL_MAX_IMAGE_BYTES", 1_500_000)
+VISUAL_MAX_TOTAL_BYTES = env_int("VISUAL_MAX_TOTAL_BYTES", 6_000_000)
 BOOTSTRAP_MESSAGES_PER_CHANNEL = env_int("BOOTSTRAP_MESSAGES_PER_CHANNEL", 20)
 MAX_OUTPUT_TOKENS = env_int("MAX_OUTPUT_TOKENS", 1800)
 MAX_TOOL_ROUNDS = env_int("MAX_TOOL_ROUNDS", 4)
@@ -149,6 +155,56 @@ def split_discord(text: str, limit: int = 1950) -> list[str]:
     if text:
         chunks.append(text)
     return chunks
+
+
+def prepare_visual_image(raw: bytes, mime: str) -> tuple[bytes, str] | None:
+    """Shrink a Discord image for model context without mutating the source file."""
+    safe_mime = (mime or "").split(";", 1)[0].lower()
+    if (
+        len(raw) <= VISUAL_MAX_IMAGE_BYTES
+        and safe_mime in {"image/jpeg", "image/png", "image/webp"}
+    ):
+        return raw, safe_mime
+
+    try:
+        with Image.open(io.BytesIO(raw)) as opened:
+            opened.seek(0)
+            image = ImageOps.exif_transpose(opened).copy()
+    except (UnidentifiedImageError, OSError, ValueError):
+        return None
+
+    max_edge = max(256, VISUAL_MAX_EDGE)
+    image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+
+    if image.mode in {"RGBA", "LA"} or "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, "white")
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        image = background
+    else:
+        image = image.convert("RGB")
+
+    quality = max(45, min(92, VISUAL_JPEG_QUALITY))
+    while True:
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=quality, optimize=True)
+        compressed = output.getvalue()
+        if len(compressed) <= VISUAL_MAX_IMAGE_BYTES:
+            return compressed, "image/jpeg"
+        if quality > 55:
+            quality = max(55, quality - 10)
+            continue
+        width, height = image.size
+        if max(width, height) <= 512:
+            log.warning(
+                "Could not reduce Discord image below %s bytes; omitting it",
+                VISUAL_MAX_IMAGE_BYTES,
+            )
+            return None
+        image = image.resize(
+            (max(1, int(width * 0.8)), max(1, int(height * 0.8))),
+            Image.Resampling.LANCZOS,
+        )
 
 
 @dataclass
@@ -896,8 +952,8 @@ class HectorBot(commands.Bot):
                 try:
                     messages = [
                         msg
-                        for msg in await self.recent_history(
-                            channel, BOOTSTRAP_MESSAGES_PER_CHANNEL
+                        async for msg in channel.history(
+                            limit=BOOTSTRAP_MESSAGES_PER_CHANNEL, oldest_first=True
                         )
                         if msg.content and not msg.content.lower().startswith(COMMAND_PREFIX)
                     ]
@@ -1052,25 +1108,6 @@ class HectorBot(commands.Bot):
             return "DM with Scarlet"
         return f"#{getattr(channel, 'name', 'unknown')}"
 
-    @staticmethod
-    async def recent_history(
-        channel: Any,
-        limit: int,
-        *,
-        before: discord.abc.Snowflake | None = None,
-    ) -> list[discord.Message]:
-        """Fetch the newest messages, then return them in chronological order."""
-        messages = [
-            message
-            async for message in channel.history(
-                limit=max(1, limit),
-                before=before,
-                oldest_first=False,
-            )
-        ]
-        messages.reverse()
-        return messages
-
     async def respond(self, message: discord.Message) -> str:
         history = await self.build_history(message)
         memory_context, query = await self.build_memory_context(message, history)
@@ -1117,15 +1154,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
     async def build_history(self, current: discord.Message) -> list[dict[str, Any]]:
         is_dm = isinstance(current.channel, discord.DMChannel)
         limit = DM_HISTORY_LIMIT if is_dm else CHANNEL_HISTORY_LIMIT
-        # Fetch only messages before the triggering Discord event, then append that
-        # event ourselves. This guarantees that every first model request ends on
-        # the live user turn and never on Hector's previous assistant message.
-        messages = await self.recent_history(
-            current.channel,
-            max(1, limit - 1),
-            before=current,
-        )
-        messages.append(current)
+        messages = [m async for m in current.channel.history(limit=limit, oldest_first=True)]
         recent_message_ids = {m.id for m in messages[-VISUAL_MESSAGE_WINDOW:]}
 
         image_budget = VISUAL_IMAGE_LIMIT
@@ -1140,6 +1169,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 image_budget -= len(selected)
 
         rendered: list[dict[str, Any]] = []
+        visual_payload_bytes = 0
         for msg in messages:
             role = "assistant" if msg.author.id == self.user.id else "user"
             prefix = (
@@ -1162,13 +1192,29 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                     except (discord.HTTPException, discord.NotFound):
                         continue
                     if len(raw) > MAX_DISCORD_FILE_BYTES:
+                        log.warning(
+                            "Omitting oversized Discord attachment %s (%s bytes)",
+                            attachment.filename,
+                            len(raw),
+                        )
                         continue
                     mime = attachment.content_type or "image/png"
-                    data = base64.b64encode(raw).decode("ascii")
+                    prepared = await asyncio.to_thread(prepare_visual_image, raw, mime)
+                    if not prepared:
+                        continue
+                    visual_raw, visual_mime = prepared
+                    if visual_payload_bytes + len(visual_raw) > VISUAL_MAX_TOTAL_BYTES:
+                        log.warning(
+                            "Visual context byte budget reached; omitting %s",
+                            attachment.filename,
+                        )
+                        continue
+                    visual_payload_bytes += len(visual_raw)
+                    data = base64.b64encode(visual_raw).decode("ascii")
                     content.append(
                         {
                             "type": "image_url",
-                            "image_url": {"url": f"data:{mime};base64,{data}"},
+                            "image_url": {"url": f"data:{visual_mime};base64,{data}"},
                         }
                     )
                 rendered.append({"role": role, "content": content})
@@ -1216,7 +1262,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
         try:
             user = self.get_user(JESSICA_ID) or await self.fetch_user(JESSICA_ID)
             dm = user.dm_channel or await user.create_dm()
-            messages = await self.recent_history(dm, DM_RIBBON_LIMIT)
+            messages = [m async for m in dm.history(limit=DM_RIBBON_LIMIT, oldest_first=True)]
         except (discord.Forbidden, discord.HTTPException, discord.NotFound):
             return ""
         lines = [
@@ -1331,22 +1377,6 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
             headers["HTTP-Referer"] = OPENROUTER_SITE_URL
 
         for _ in range(MAX_TOOL_ROUNDS):
-            if messages and messages[-1].get("role") not in {"user", "tool"}:
-                log.error(
-                    "Repairing invalid OpenRouter turn ending in role=%s",
-                    messages[-1].get("role"),
-                )
-                live = context.message
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"[Discord | {self.channel_label(live.channel)} | "
-                            f"{clean_name(live.author)} | user_id={live.author.id}]\n"
-                            f"{live.content or '[The user sent an attachment.]'}"
-                        ),
-                    }
-                )
             payload = {
                 "model": OPENROUTER_MODEL,
                 "messages": messages,
@@ -1416,7 +1446,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 return {"ok": False, "error": "No single readable channel matched."}
             limit = max(1, min(50, int(args.get("limit", 20))))
             lines = []
-            for msg in await self.recent_history(channel, limit):
+            async for msg in channel.history(limit=limit, oldest_first=True):
                 lines.append(
                     {
                         "author": clean_name(msg.author),
