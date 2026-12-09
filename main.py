@@ -102,6 +102,11 @@ DM_ALLOWED_IDS = {
 COMMAND_PREFIX = os.getenv("COMMAND_PREFIX", "!hector").strip().lower()
 CHANNEL_HISTORY_LIMIT = env_int("CHANNEL_HISTORY_LIMIT", 20)
 DM_HISTORY_LIMIT = env_int("DM_HISTORY_LIMIT", 150)
+# Prompt-cache ratchet: the history window is pinned to an anchor message and
+# grows from *_HISTORY_LIMIT up to *_HISTORY_LIMIT + *_HISTORY_STEP before it
+# snaps back. Set a step to 0 to restore the old every-turn sliding window.
+CHANNEL_HISTORY_STEP = env_int("CHANNEL_HISTORY_STEP", 10)
+DM_HISTORY_STEP = env_int("DM_HISTORY_STEP", 50)
 DM_RIBBON_LIMIT = env_int("DM_RIBBON_LIMIT", 10)
 RECENT_MEMORY_LIMIT = env_int("RECENT_MEMORY_LIMIT", 20)
 MEMORY_RAG_LIMIT = env_int("MEMORY_RAG_LIMIT", 15)
@@ -211,6 +216,8 @@ def prepare_visual_image(raw: bytes, mime: str) -> tuple[bytes, str] | None:
 class ToolContext:
     message: discord.Message
     generated_files: list[Path]
+    history_anchor: int | None = None
+    history_size: int = 0
 
 
 class HectorStore:
@@ -869,6 +876,9 @@ class HectorBot(commands.Bot):
         self.ci = ""
         self._bootstrapped = False
         self._spend_report_task: asyncio.Task | None = None
+        # channel id -> id of the oldest message pinned into the prompt window.
+        # In memory only: a restart costs one cold request per channel.
+        self._history_anchors: dict[int, int] = {}
 
     async def setup_hook(self):
         self.openrouter_session = aiohttp.ClientSession(
@@ -1189,6 +1199,8 @@ class HectorBot(commands.Bot):
         # byte-stable so its implicit prefix cache has something reusable; volatile
         # Discord facts and retrieved memories ride in a host envelope immediately
         # before the live user turn instead of becoming extra system messages.
+        # windowed_history() keeps the history block stable between turns too;
+        # only the envelope and the newest message should differ per request.
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.ci},
         ]
@@ -1209,7 +1221,12 @@ class HectorBot(commands.Bot):
         )
         messages.append(history[-1])
 
-        tool_context = ToolContext(message=message, generated_files=[])
+        tool_context = ToolContext(
+            message=message,
+            generated_files=[],
+            history_anchor=self._history_anchors.get(message.channel.id),
+            history_size=len(history),
+        )
         answer = await self.openrouter_tool_loop(messages, tool_context)
         await self.apply_memory_tags(message, answer)
         return strip_memory_tags(answer)
@@ -1234,15 +1251,47 @@ Use tools only when they materially help. Never claim a post, lookup, memory cha
 If you want to preserve a new Jessica-specific memory, include one [REMEMBER: brief first-person note] tag in your response. Use [FORGET: id] only for a clearly superseded or false Jessica memory.
 """.strip()
 
-    async def build_history(self, current: discord.Message) -> list[dict[str, Any]]:
+    async def windowed_history(self, current: discord.Message) -> list[discord.Message]:
+        """Return a prompt-cache-friendly history window ending at ``current``.
+
+        A plain "latest N messages" window slides on every turn: the oldest
+        message drops off, so everything after the system instruction differs
+        from the previous request and Gemini's implicit prefix cache can only
+        ever match the CI. Instead, pin the window's first message (the anchor)
+        and let the window grow from ``floor`` to ``floor + step`` messages.
+        Every request in that stretch shares the same prefix. When the anchor
+        ages past the ceiling or vanishes (deleted, restart), snap back to the
+        newest ``floor`` messages and pin a new anchor: one cold request every
+        ``step`` messages instead of every request.
+        """
         is_dm = isinstance(current.channel, discord.DMChannel)
-        limit = DM_HISTORY_LIMIT if is_dm else CHANNEL_HISTORY_LIMIT
+        floor = max(1, DM_HISTORY_LIMIT if is_dm else CHANNEL_HISTORY_LIMIT)
+        step = max(0, DM_HISTORY_STEP if is_dm else CHANNEL_HISTORY_STEP)
         messages = await self.recent_history(
             current.channel,
-            max(0, limit - 1),
+            floor + step - 1,
             before=current,
         )
         messages.append(current)
+
+        channel_id = current.channel.id
+        anchor_id = self._history_anchors.get(channel_id)
+        start = next(
+            (i for i, msg in enumerate(messages) if msg.id == anchor_id), None
+        )
+        if start is None:
+            start = max(0, len(messages) - floor)
+            self._history_anchors[channel_id] = messages[start].id
+            log.info(
+                "History window re-anchored channel=%s anchor=%s size=%s",
+                channel_id,
+                messages[start].id,
+                len(messages) - start,
+            )
+        return messages[start:]
+
+    async def build_history(self, current: discord.Message) -> list[dict[str, Any]]:
+        messages = await self.windowed_history(current)
         recent_message_ids = {m.id for m in messages[-VISUAL_MESSAGE_WINDOW:]}
 
         image_budget = VISUAL_IMAGE_LIMIT
@@ -1536,7 +1585,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
             log.info(
                 "OpenRouter completion id=%s model=%s provider=%s tier=%s "
                 "finish=%s cost=%s prompt=%s cached=%s cache_write=%s "
-                "cache_rate=%.1f%% session=%s",
+                "cache_rate=%.1f%% session=%s window=%s anchor=%s",
                 data.get("id"),
                 data.get("model"),
                 data.get("provider"),
@@ -1548,19 +1597,25 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 int(prompt_details.get("cache_write_tokens") or 0),
                 cache_rate,
                 session_id,
+                context.history_size,
+                context.history_anchor,
             )
             assistant = data["choices"][0]["message"]
             tool_calls = assistant.get("tool_calls") or []
             if not tool_calls:
                 return assistant.get("content") or ""
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": assistant.get("content"),
-                    "tool_calls": tool_calls,
-                }
-            )
+            assistant_turn: dict[str, Any] = {
+                "role": "assistant",
+                "content": assistant.get("content"),
+                "tool_calls": tool_calls,
+            }
+            # Gemini thinking models sign their function calls. Hand the
+            # signatures back unchanged so the follow-up round is valid and
+            # matches what Google already has cached for this turn.
+            if assistant.get("reasoning_details"):
+                assistant_turn["reasoning_details"] = assistant["reasoning_details"]
+            messages.append(assistant_turn)
             for call in tool_calls:
                 try:
                     args = json.loads(call["function"].get("arguments") or "{}")
