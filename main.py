@@ -1123,12 +1123,13 @@ class HectorBot(commands.Bot):
                 "`!hector remember <first-person memory>`\n"
                 "`!hector edit <id> <replacement>`\n`!hector forget <id>`\n"
                 "`!hector seed`\n`!hector spend`\n"
-                "`!hector say <channel-id-or-name> <message>`",
+                "`!hector say <channel-id-or-name> <message>`\n"
+                "`!hector restart` (DM only: clears refusal cuts, reloads the CI)",
                 mention_author=False,
             )
             return True
 
-        if not self.store and command not in {"say"}:
+        if not self.store and command not in {"say", "restart"}:
             await message.reply("The memory hold is not connected.", mention_author=False)
             return True
 
@@ -1191,9 +1192,46 @@ class HectorBot(commands.Bot):
                 else:
                     await channel.send(parts[2])
                     await message.reply(f"Sent to `#{channel.name}`.", mention_author=False)
+        elif command == "restart":
+            if not isinstance(message.channel, discord.DMChannel):
+                await message.reply("Use that command from our DM.", mention_author=False)
+            else:
+                await message.reply(self.soft_restart(), mention_author=False)
         else:
             await message.reply("Unknown or incomplete command. Try `!hector help`.", mention_author=False)
         return True
+
+    def soft_restart(self) -> str:
+        """Everything a process restart fixes for Jessica, without going offline.
+
+        Clears every refusal cut, struck exchange and strike count so Hector
+        gets his full recent log back, and re-reads the CI from disk. Only
+        channels that were cut lose their cache anchor (one cold turn there).
+        """
+        cuts = (
+            len(self._history_cutoff)
+            + sum(len(gaps) for gaps in self._history_gaps.values())
+            + (1 if self._ribbon_cutoff else 0)
+        )
+        # A cut re-pins the cache anchor after the cut point; release it so the
+        # window can reach back over the restored messages.
+        for channel_id in self._history_cutoff:
+            self._history_anchors.pop(channel_id, None)
+        self._history_cutoff.clear()
+        self._history_gaps.clear()
+        self._block_strikes.clear()
+        self._ribbon_cutoff = None
+        try:
+            self.ci = CI_PATH.read_text(encoding="utf-8")
+            ci_note = "CI reloaded."
+        except OSError:
+            log.exception("Soft restart could not re-read the CI")
+            ci_note = "CI file unreadable; kept the one already loaded."
+        log.info("Soft restart: cleared %s cut(s); %s", cuts, ci_note)
+        return (
+            f"Fresh start. Cleared {cuts} refusal cut(s), so Hector has his full "
+            f"recent log again. {ci_note}"
+        )
 
     def channel_label(self, channel: Any) -> str:
         if isinstance(channel, discord.DMChannel):
