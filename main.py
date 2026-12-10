@@ -62,6 +62,12 @@ BOT_NAME = os.getenv("BOT_NAME", "Hector")
 DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemini-4-neon").strip()
+# Models Jessica can switch between with `!hector model <name>`. Her choice is
+# saved in Postgres and outlives restarts; OPENROUTER_MODEL is the default.
+MODEL_CHOICES = {
+    "neon": os.getenv("OPENROUTER_NEON_MODEL", "google/gemini-4-neon").strip(),
+    "carbon": os.getenv("OPENROUTER_CARBON_MODEL", "google/gemini-4-carbon").strip(),
+}
 OPENROUTER_SERVICE_TIER = os.getenv("OPENROUTER_SERVICE_TIER", "").strip().lower()
 OPENROUTER_URL = os.getenv(
     "OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions"
@@ -118,7 +124,10 @@ VISUAL_JPEG_QUALITY = env_int("VISUAL_JPEG_QUALITY", 82)
 VISUAL_MAX_IMAGE_BYTES = env_int("VISUAL_MAX_IMAGE_BYTES", 1_500_000)
 VISUAL_MAX_TOTAL_BYTES = env_int("VISUAL_MAX_TOTAL_BYTES", 6_000_000)
 BOOTSTRAP_MESSAGES_PER_CHANNEL = env_int("BOOTSTRAP_MESSAGES_PER_CHANNEL", 20)
-MAX_OUTPUT_TOKENS = env_int("MAX_OUTPUT_TOKENS", 1800)
+# Thinking and the visible reply share this budget, so it must sit far above
+# any real reply. Long replies are already split across Discord messages.
+# 0 = send no limit at all (OpenRouter then applies the model's own ceiling).
+MAX_OUTPUT_TOKENS = env_int("MAX_OUTPUT_TOKENS", 16000)
 MAX_TOOL_ROUNDS = env_int("MAX_TOOL_ROUNDS", 4)
 MAX_DISCORD_FILE_BYTES = env_int("MAX_DISCORD_FILE_BYTES", 24 * 1024 * 1024)
 
@@ -147,6 +156,8 @@ HOST_NOTICES = {ERROR_REPLY, NARROW_BLOCK_NOTICE, BLOCK_NOTICE, MEMORY_BLOCK_NOT
 
 REMEMBER_RE = re.compile(r"\[REMEMBER:\s*(.*?)\]", re.I | re.S)
 FORGET_RE = re.compile(r"\[FORGET:\s*(\d+)\s*\]", re.I)
+# A tag the reply was cut off in the middle of: never saved, never posted.
+DANGLING_TAG_RE = re.compile(r"\[\s*(?:REMEMBER|FORGET):[^\]]*\Z", re.I | re.S)
 
 
 def utcnow() -> datetime:
@@ -164,6 +175,7 @@ def vector_literal(values: Iterable[float]) -> str:
 def strip_memory_tags(text: str) -> str:
     text = REMEMBER_RE.sub("", text)
     text = FORGET_RE.sub("", text)
+    text = DANGLING_TAG_RE.sub("", text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
@@ -327,6 +339,15 @@ class HectorStore:
                     recipient_id BIGINT NOT NULL,
                     sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     PRIMARY KEY (report_date, recipient_id)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hector_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
                 """
             )
@@ -772,7 +793,7 @@ class HectorStore:
         await asyncio.to_thread(
             self._record_openrouter_usage,
             generation_id,
-            str(data.get("model") or OPENROUTER_MODEL),
+            str(data.get("model") or "unknown"),
             str(data.get("provider")) if data.get("provider") else None,
             str(data.get("service_tier") or OPENROUTER_SERVICE_TIER or "default"),
             session_id,
@@ -887,6 +908,28 @@ class HectorStore:
             self._mark_spend_report_sent, report_date, recipient_id
         )
 
+    def _get_setting(self, key: str) -> str | None:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT value FROM hector_settings WHERE key=%s", (key,))
+            row = cur.fetchone()
+            return str(row[0]) if row else None
+
+    async def get_setting(self, key: str) -> str | None:
+        return await asyncio.to_thread(self._get_setting, key)
+
+    def _set_setting(self, key: str, value: str) -> None:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO hector_settings (key, value) VALUES (%s, %s)
+                ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=NOW()
+                """,
+                (key, value),
+            )
+
+    async def set_setting(self, key: str, value: str) -> None:
+        await asyncio.to_thread(self._set_setting, key, value)
+
 
 class HectorBot(commands.Bot):
     def __init__(self):
@@ -901,6 +944,7 @@ class HectorBot(commands.Bot):
         # for its internal HTTPClient. Overwriting it prevents Discord from booting.
         self.openrouter_session: aiohttp.ClientSession | None = None
         self.ci = ""
+        self.model = OPENROUTER_MODEL  # switched by `!hector model`, saved in Postgres
         self._bootstrapped = False
         self._spend_report_task: asyncio.Task | None = None
         # channel id -> id of the oldest message pinned into the prompt window.
@@ -924,11 +968,47 @@ class HectorBot(commands.Bot):
         self.ci = CI_PATH.read_text(encoding="utf-8")
         if self.store:
             await asyncio.to_thread(self.store.init_schema)
+            await self.load_saved_model()
             await self.seed_memories()
             if OPENROUTER_SPEND_REPORT_USER_ID:
                 self._spend_report_task = asyncio.create_task(
                     self.openrouter_spend_report_loop()
                 )
+
+    async def load_saved_model(self) -> None:
+        """Restore Jessica's last `!hector model` choice, if it is still offered."""
+        try:
+            saved = await self.store.get_setting("model")
+        except Exception:
+            log.exception("Could not read the saved model; using %s", self.model)
+            return
+        if saved and saved in MODEL_CHOICES.values():
+            self.model = saved
+            log.info("Using saved model choice %s", saved)
+
+    def model_name(self, slug: str | None = None) -> str:
+        slug = slug or self.model
+        return next((name for name, s in MODEL_CHOICES.items() if s == slug), slug)
+
+    async def switch_model(self, choice: str) -> str:
+        choice = choice.strip().lower()
+        options = " or ".join(f"`{COMMAND_PREFIX} model {n}`" for n in MODEL_CHOICES)
+        if not choice:
+            return f"Hector is running on **{self.model_name()}** (`{self.model}`). Switch with {options}."
+        if choice not in MODEL_CHOICES:
+            return f"I only know {', '.join(f'`{n}`' for n in MODEL_CHOICES)}."
+        self.model = MODEL_CHOICES[choice]
+        note = ""
+        if self.store:
+            try:
+                await self.store.set_setting("model", self.model)
+            except Exception:
+                log.exception("Could not save the model choice")
+                note = " I couldn't save the choice, so a full restart will undo it."
+        else:
+            note = " No database is connected, so a full restart will undo it."
+        log.info("Model switched to %s", self.model)
+        return f"Hector now runs on **{choice}** (`{self.model}`).{note}"
 
     async def close(self):
         if self._spend_report_task:
@@ -1124,19 +1204,20 @@ class HectorBot(commands.Bot):
                 "`!hector edit <id> <replacement>`\n`!hector forget <id>`\n"
                 "`!hector seed`\n`!hector spend`\n"
                 "`!hector say <channel-id-or-name> <message>`\n"
-                "`!hector restart` (DM only: clears refusal cuts, reloads the CI)",
+                "`!hector restart` (DM only: clears refusal cuts, reloads the CI)\n"
+                "`!hector model [neon|carbon]` (shows or switches his model)",
                 mention_author=False,
             )
             return True
 
-        if not self.store and command not in {"say", "restart"}:
+        if not self.store and command not in {"say", "restart", "model"}:
             await message.reply("The memory hold is not connected.", mention_author=False)
             return True
 
         if command == "status":
             count = await self.store.memory_count() if self.store else 0
             await message.reply(
-                f"Model: `{OPENROUTER_MODEL}`\nMemories: `{count}`\n"
+                f"Model: **{self.model_name()}** (`{self.model}`)\nMemories: `{count}`\n"
                 f"Reference portrait: `{'ready' if HECTOR_REFERENCE_IMAGE_PATH.exists() else 'missing'}`\n"
                 f"Image model: `{IMAGE_MODEL}`",
                 mention_author=False,
@@ -1192,6 +1273,9 @@ class HectorBot(commands.Bot):
                 else:
                     await channel.send(parts[2])
                     await message.reply(f"Sent to `#{channel.name}`.", mention_author=False)
+        elif command == "model":
+            choice = parts[1] if len(parts) > 1 else ""
+            await message.reply(await self.switch_model(choice), mention_author=False)
         elif command == "restart":
             if not isinstance(message.channel, discord.DMChannel):
                 await message.reply("Use that command from our DM.", mention_author=False)
@@ -1769,16 +1853,17 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
 
         for _ in range(MAX_TOOL_ROUNDS):
             payload = {
-                "model": OPENROUTER_MODEL,
+                "model": self.model,
                 "session_id": session_id,
                 "messages": messages,
                 "tools": self.tool_schemas(),
                 "tool_choice": "auto",
                 "parallel_tool_calls": False,
-                "max_tokens": MAX_OUTPUT_TOKENS,
                 "temperature": 0.82,
                 "usage": {"include": True},
             }
+            if MAX_OUTPUT_TOKENS > 0:
+                payload["max_tokens"] = MAX_OUTPUT_TOKENS
             if OPENROUTER_SERVICE_TIER:
                 payload["service_tier"] = OPENROUTER_SERVICE_TIER
             async with self.openrouter_session.post(
@@ -1795,6 +1880,12 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                     self.store.record_openrouter_usage(data, session_id)
                 )
             finish_reason = (data.get("choices") or [{}])[0].get("finish_reason")
+            if finish_reason == "length":
+                log.warning(
+                    "Reply hit the output budget (max_tokens=%s, thinking included) "
+                    "and was cut short; raise MAX_OUTPUT_TOKENS if this repeats",
+                    MAX_OUTPUT_TOKENS or "model default",
+                )
             usage = data.get("usage") or {}
             prompt_details = usage.get("prompt_tokens_details") or {}
             prompt_tokens = int(usage.get("prompt_tokens") or 0)
