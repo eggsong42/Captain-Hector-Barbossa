@@ -122,6 +122,29 @@ MAX_OUTPUT_TOKENS = env_int("MAX_OUTPUT_TOKENS", 1800)
 MAX_TOOL_ROUNDS = env_int("MAX_TOOL_ROUNDS", 4)
 MAX_DISCORD_FILE_BYTES = env_int("MAX_DISCORD_FILE_BYTES", 24 * 1024 * 1024)
 
+ERROR_REPLY = (
+    "*I bare me teeth at some unseen machinery.* The works have fouled. "
+    "Give me a moment before ye ask again."
+)
+NARROW_BLOCK_NOTICE = (
+    "*I go still, then glare up at the beams as though the censor lives in the rafters.* "
+    "Google's gatekeepers refused our last exchange, so I've struck it from the log. "
+    "Everything before it I still hold. Speak again and we sail on."
+)
+BLOCK_NOTICE = (
+    "*I go still, then glare up at the beams as though the censor lives in the rafters.* "
+    "Google's gatekeepers have refused the whole of our recent log, and they'll not be "
+    "argued with. I've cut that stretch loose. Speak again and we sail on from yer next "
+    "word; what I keep in me memory hold stays with me."
+)
+MEMORY_BLOCK_NOTICE = (
+    "*I scowl at the ledger.* The gatekeepers refused me again with our log already cut, "
+    "so the snag is not in our talk. It rides somewhere in me memory hold. Have a look at "
+    "the newest entries with `!hector memories`."
+)
+# Host-written lines Hector "says" that are not real model replies.
+HOST_NOTICES = {ERROR_REPLY, NARROW_BLOCK_NOTICE, BLOCK_NOTICE, MEMORY_BLOCK_NOTICE}
+
 REMEMBER_RE = re.compile(r"\[REMEMBER:\s*(.*?)\]", re.I | re.S)
 FORGET_RE = re.compile(r"\[FORGET:\s*(\d+)\s*\]", re.I)
 
@@ -218,6 +241,10 @@ class ToolContext:
     generated_files: list[Path]
     history_anchor: int | None = None
     history_size: int = 0
+
+
+class ContentBlocked(RuntimeError):
+    """Google refused the whole request with its non-configurable filter."""
 
 
 class HectorStore:
@@ -879,6 +906,16 @@ class HectorBot(commands.Bot):
         # channel id -> id of the oldest message pinned into the prompt window.
         # In memory only: a restart costs one cold request per channel.
         self._history_anchors: dict[int, int] = {}
+        # channel id -> id of a message whose request Google refused. Nothing at
+        # or before it is sent again, so one refusal can't brick the channel.
+        self._history_cutoff: dict[int, int] = {}
+        # Same idea for the private DM ribbon that rides along in shared rooms.
+        self._ribbon_cutoff: int | None = None
+        # channel id -> inclusive (first_id, last_id) stretches to leave out.
+        # A first refusal only strikes the exchange since Hector's last reply.
+        self._history_gaps: dict[int, list[tuple[int, int]]] = {}
+        # channel id -> refusals in a row; any successful reply resets it.
+        self._block_strikes: dict[int, int] = {}
 
     async def setup_hook(self):
         self.openrouter_session = aiohttp.ClientSession(
@@ -1055,11 +1092,7 @@ class HectorBot(commands.Bot):
                 response = await self.respond(message)
             except Exception:
                 log.exception("Response failed")
-                await message.reply(
-                    "*I bare me teeth at some unseen machinery.* The works have fouled. "
-                    "Give me a moment before ye ask again.",
-                    mention_author=False,
-                )
+                await message.reply(ERROR_REPLY, mention_author=False)
                 return
 
         for chunk in split_discord(response):
@@ -1189,8 +1222,11 @@ class HectorBot(commands.Bot):
         return messages
 
     async def respond(self, message: discord.Message) -> str:
-        history = await self.build_history(message)
-        memory_context, query = await self.build_memory_context(message, history)
+        window = await self.windowed_history(message)
+        history = await self.build_history(message, window)
+        memory_context, query, memory_ids = await self.build_memory_context(
+            message, history
+        )
         dm_ribbon = await self.build_dm_ribbon(message)
         cross_context = await self.build_cross_context(message, query)
 
@@ -1227,9 +1263,80 @@ class HectorBot(commands.Bot):
             history_anchor=self._history_anchors.get(message.channel.id),
             history_size=len(history),
         )
-        answer = await self.openrouter_tool_loop(messages, tool_context)
+        try:
+            answer = await self.openrouter_tool_loop(messages, tool_context)
+        except ContentBlocked:
+            return self.cut_blocked_thread(message, window, memory_ids)
+        self._block_strikes.pop(message.channel.id, None)
         await self.apply_memory_tags(message, answer)
         return strip_memory_tags(answer)
+
+    def is_real_reply(self, msg: discord.Message) -> bool:
+        return msg.author.id == self.user.id and (
+            (msg.content or "").strip() not in HOST_NOTICES
+        )
+
+    def last_exchange_start(self, window: list[discord.Message]) -> int | None:
+        """Id of the first message of Hector's newest real reply in the window.
+
+        That reply came from a request Google accepted, so anything that made
+        the current request unacceptable arrived from that reply onwards.
+        """
+        i = len(window) - 2  # the live message is last
+        while i >= 0 and not self.is_real_reply(window[i]):
+            i -= 1
+        if i < 0:
+            return None
+        while i > 0 and self.is_real_reply(window[i - 1]):
+            i -= 1  # long replies are split across several Discord messages
+        return window[i].id
+
+    def cut_blocked_thread(
+        self,
+        message: discord.Message,
+        window: list[discord.Message],
+        memory_ids: list[int],
+    ) -> str:
+        """Leave the refused material out of later requests, smallest cut first.
+
+        Google judges the whole request. Without this, the refused material
+        stays in the history window (and the DM ribbon) and every later
+        request is refused too, even "Testing...". Nothing is retried here.
+
+        1st refusal in a row: strike only the exchange since Hector's last
+            real reply; older history stays.
+        2nd: cut the whole recent log; long-term memories stay.
+        Again with an almost empty log: the snag must be in a saved memory.
+        """
+        channel_id = message.channel.id
+        strikes = self._block_strikes.get(channel_id, 0) + 1
+        self._block_strikes[channel_id] = strikes
+        if not isinstance(message.channel, discord.DMChannel):
+            self._ribbon_cutoff = message.id
+
+        start = self.last_exchange_start(window) if strikes == 1 else None
+        if start is not None:
+            self._history_gaps.setdefault(channel_id, []).append((start, message.id))
+            scope, notice = "last exchange", NARROW_BLOCK_NOTICE
+        else:
+            self._history_cutoff[channel_id] = message.id
+            if strikes >= 2 and len(window) <= 4 and isinstance(
+                message.channel, discord.DMChannel
+            ):
+                scope, notice = "whole log; snag likely in memories", MEMORY_BLOCK_NOTICE
+            else:
+                scope, notice = "whole log", BLOCK_NOTICE
+        log.warning(
+            "Google refused the request (PROHIBITED_CONTENT); dropped %s "
+            "channel=%s at message=%s strike=%s window=%s memory_ids_in_request=%s",
+            scope,
+            channel_id,
+            message.id,
+            strikes,
+            len(window),
+            memory_ids,
+        )
+        return notice
 
     def runtime_rules(self, message: discord.Message) -> str:
         is_dm = isinstance(message.channel, discord.DMChannel)
@@ -1275,6 +1382,23 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
         messages.append(current)
 
         channel_id = current.channel.id
+        cutoff = self._history_cutoff.get(channel_id)
+        if cutoff is not None:
+            kept = [msg for msg in messages if msg.id > cutoff]
+            if len(kept) == len(messages):
+                # The cut point has aged out of the fetch range on its own.
+                del self._history_cutoff[channel_id]
+            messages = kept
+
+        gaps = self._history_gaps.get(channel_id)
+        if gaps:
+            # Forget stretches that have aged out of the fetch range.
+            oldest = messages[0].id
+            gaps[:] = [(lo, hi) for lo, hi in gaps if hi >= oldest]
+            if not gaps:
+                del self._history_gaps[channel_id]
+            messages = self.drop_gaps(channel_id, messages)
+
         anchor_id = self._history_anchors.get(channel_id)
         start = next(
             (i for i, msg in enumerate(messages) if msg.id == anchor_id), None
@@ -1290,8 +1414,20 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
             )
         return messages[start:]
 
-    async def build_history(self, current: discord.Message) -> list[dict[str, Any]]:
-        messages = await self.windowed_history(current)
+    def drop_gaps(
+        self, channel_id: int, messages: list[discord.Message]
+    ) -> list[discord.Message]:
+        gaps = self._history_gaps.get(channel_id) or []
+        return [
+            msg for msg in messages if not any(lo <= msg.id <= hi for lo, hi in gaps)
+        ]
+
+    async def build_history(
+        self,
+        current: discord.Message,
+        window: list[discord.Message] | None = None,
+    ) -> list[dict[str, Any]]:
+        messages = window if window is not None else await self.windowed_history(current)
         recent_message_ids = {m.id for m in messages[-VISUAL_MESSAGE_WINDOW:]}
 
         image_budget = VISUAL_IMAGE_LIMIT
@@ -1369,14 +1505,14 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
 
     async def build_memory_context(
         self, message: discord.Message, history: list[dict[str, Any]]
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, list[int]]:
         query = message.content.strip()
         for item in history[-8:]:
             content = item.get("content")
             if isinstance(content, str):
                 query += "\n" + content[-1200:]
         if not self.store:
-            return "", query
+            return "", query, []
 
         recent = await self.store.recent_memories(RECENT_MEMORY_LIMIT)
         exclude = [int(row[0]) for row in recent]
@@ -1391,7 +1527,8 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
         lines.append("\nOlder memories recalled by meaning:")
         for mid, memory, channel, created, similarity in relevant:
             lines.append(f"[memory #{mid} | relevance {float(similarity):.3f}] {memory}")
-        return "\n".join(lines), query
+        memory_ids = [int(row[0]) for row in recent] + [int(row[0]) for row in relevant]
+        return "\n".join(lines), query, memory_ids
 
     async def build_dm_ribbon(self, current: discord.Message) -> str:
         if current.author.id == JESSICA_ID and isinstance(current.channel, discord.DMChannel):
@@ -1401,6 +1538,16 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
             dm = user.dm_channel or await user.create_dm()
             messages = await self.recent_history(dm, DM_RIBBON_LIMIT)
         except (discord.Forbidden, discord.HTTPException, discord.NotFound):
+            return ""
+        cutoffs = [
+            c for c in (self._history_cutoff.get(dm.id), self._ribbon_cutoff) if c
+        ]
+        if cutoffs:
+            if self._ribbon_cutoff and all(m.id > self._ribbon_cutoff for m in messages):
+                self._ribbon_cutoff = None
+            messages = [m for m in messages if m.id > max(cutoffs)]
+        messages = self.drop_gaps(dm.id, messages)
+        if not messages:
             return ""
         lines = [
             "--- PRIVATE DM CONTINUITY RIBBON: SCARLET ---",
@@ -1568,6 +1715,8 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
             ) as response:
                 body = await response.text()
                 if response.status >= 400:
+                    if "PROHIBITED_CONTENT" in body:
+                        raise ContentBlocked(body[:800])
                     raise RuntimeError(f"OpenRouter {response.status}: {body[:800]}")
                 data = json.loads(body)
             if self.store:
