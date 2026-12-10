@@ -1418,6 +1418,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
             before=current,
         )
         messages.append(current)
+        messages = self.drop_command_traffic(messages)
 
         channel_id = current.channel.id
         cutoff = self._history_cutoff.get(channel_id)
@@ -1451,6 +1452,37 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
                 len(messages) - start,
             )
         return messages[start:]
+
+    @staticmethod
+    def is_command(msg: Any) -> bool:
+        return (getattr(msg, "content", "") or "").strip().lower().startswith(
+            COMMAND_PREFIX
+        )
+
+    def drop_command_traffic(
+        self, messages: list[discord.Message]
+    ) -> list[discord.Message]:
+        """Leave `!hector` commands and the bot's replies to them out of prompts.
+
+        They are machinery, not conversation. Left in, a memory listing would be
+        re-sent every turn (including the text of a memory just forgotten) and
+        Hector would read it as something he said.
+        """
+        command_ids = {msg.id for msg in messages if self.is_command(msg)}
+
+        def answers_command(msg: discord.Message) -> bool:
+            ref = getattr(msg, "reference", None)
+            if msg.author.id != self.user.id or not ref:
+                return False
+            return ref.message_id in command_ids or self.is_command(
+                getattr(ref, "resolved", None)
+            )
+
+        return [
+            msg
+            for msg in messages
+            if msg.id not in command_ids and not answers_command(msg)
+        ]
 
     def drop_gaps(
         self, channel_id: int, messages: list[discord.Message]
@@ -1577,6 +1609,7 @@ If you want to preserve a new Jessica-specific memory, include one [REMEMBER: br
             messages = await self.recent_history(dm, DM_RIBBON_LIMIT)
         except (discord.Forbidden, discord.HTTPException, discord.NotFound):
             return ""
+        messages = self.drop_command_traffic(messages)
         cutoffs = [
             c for c in (self._history_cutoff.get(dm.id), self._ribbon_cutoff) if c
         ]
